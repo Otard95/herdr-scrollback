@@ -1,42 +1,61 @@
-// Opens the focused terminal's screen and history in nvim, read-only, in a new tab, for
-// what copy mode can't do: block select (Ctrl+V), search, and so on. Opened with
-// Ctrl+Shift+X; :q closes the tab and goes back to the tab it was opened from. A popup
-// with nothing to show: it opens the tab and closes itself.
+// Shows the focused terminal's screen and history in nvim, read-only, in its own pane,
+// for what copy mode can't do: block select (Ctrl+V), search, and so on. Opened with
+// Ctrl+Shift+X; q puts the terminal back. A popup with nothing to show: it starts nvim
+// and closes itself.
+//
+// Herdr takes 300-450 ms to pick up a new terminal, and terminal.show ignores one it
+// hasn't picked up yet. So a standby terminal waits, already picked up, on a FIFO: the
+// mod shows it in the pane, then tells it what to read. Each use starts the next standby.
 
 import { View, div } from "gpui-kit";
-import { focused, terminals, run, home, props, closeOverlay, notify } from "herdr";
+import { focused, terminals, run, exec, home, appHome, props, closeOverlay, notify } from "herdr";
 
 // Lines of history above the screen; nvim handles far more, but hc read sends it all at once.
 // Only at a shell: hc reads a full-screen program's history by scrolling it, which takes
 // seconds, so then only its screen.
 const HISTORY = 10000;
+// How long a new standby may take to be picked up, on the first use after a restart.
+const PICKUP_WAIT_MS = 3000;
+const LABEL = "scrollback";
 
-// Runs in the new tab's terminal, which has hc and herdr-app on its PATH. $1 is the
-// terminal to read, $2 the tab to go back to, $3 the lines of history. Herdr's launcher
-// starts a shell after the program, so the script closes its own tab, found from the
-// terminal's labels.
-const SCRIPT = `f=$(mktemp) || exit 1
-hc read --lines "$3" "$1" > "$f" && nvim -R + "$f"
+// Runs in the standby terminal. $1: nvim's config. Waits on its FIFO for the terminal to
+// read, its pane, the lines of history and the pane's size, then waits for its own
+// terminal to take the pane's size so nvim lays out the text as it was on screen.
+// nvim --clean --noplugin skips your config and plugins: it starts in 20 ms, not 270 ms.
+const STANDBY = `fifo=/tmp/herdr-scrollback-$HC_TERMINAL_ID
+trap 'rm -f "$fifo"' EXIT
+rm -f "$fifo"; mkfifo "$fifo" || exit 1
+read -r target pane lines rows cols < "$fifo"
+rm -f "$fifo"
+hc label "$HC_TERMINAL_ID" ${LABEL}=busy >/dev/null
+f=$(mktemp) || exit 1
+hc read --lines "$lines" "$target" > "$f"
+i=0
+while [ "$(stty size)" != "$rows $cols" ] && [ $i -lt 100 ]; do sleep 0.005; i=$((i + 1)); done
+nvim --clean --noplugin -n -R -u "$1" "$f"
 rm -f "$f"
-self=$(hc get "$HC_TERMINAL_ID" --json | sed -n 's/.*"herdr\\.tab":"\\([^"]*\\)".*/\\1/p')
-herdr-app do tab.select "{\\"id\\":\\"$2\\"}" >/dev/null
-[ -n "$self" ] && herdr-app do tab.close "{\\"id\\":\\"$self\\"}" >/dev/null`;
+herdr-app do terminal.show "{\\"pane\\":\\"$pane\\"}" >/dev/null`;
 
 export default class Scrollback extends View {
-  init() {
+  init(_props, cx) {
     const at = focused();
-    if (at?.terminal) {
-      run("tab.new", {
-        name: "scrollback",
-        // Not the terminal's own folder: an .envrc there makes the shell load direnv first.
-        folder: home(),
-        argv: ["sh", "-c", SCRIPT, "sh", at.terminal, at.tab, String(atShell(at.terminal) ? HISTORY : 0)],
-      });
-    } else {
-      notify({ title: "Scrollback", body: "Focus a terminal first.", level: "warning" });
-    }
     const overlay = props()?.overlay;
-    if (overlay) closeOverlay(overlay);
+    if (!overlay) return; // herdr-app check: start nothing
+    if (!at?.terminal || !at.pane) {
+      notify({ title: "Scrollback", body: "Focus a terminal first.", level: "warning" });
+      closeOverlay(overlay);
+      return;
+    }
+    const { terminal, pane } = at;
+    // Closing the popup cancels its pending calls, so it closes once they're done.
+    cx.spawn(async (cx) => {
+      try {
+        await open(terminal, pane, cx);
+      } catch (error) {
+        notify({ title: "Scrollback", body: String(error), level: "error" });
+      }
+      closeOverlay(overlay);
+    });
   }
 
   render() {
@@ -44,5 +63,44 @@ export default class Scrollback extends View {
   }
 }
 
-/** Whether a shell, not a program it started, is in front in `terminal`. */
-const atShell = (/** @type {string} */ terminal) => terminals().find((t) => t.address === terminal)?.program?.shell === true;
+/**
+ * @param {string} terminal
+ * @param {string} pane
+ */
+async function open(terminal, pane, cx) {
+  const source = terminals().find((t) => t.address === terminal);
+  const standby = idle() ?? (await pickedUp(await start(), cx));
+  run("terminal.show", { terminal: standby, pane });
+  const lines = source?.program?.shell === true ? HISTORY : 0;
+  const order = [terminal, pane, lines, source?.rows ?? 0, source?.cols ?? 0].join(" ");
+  const sent = await exec("sh", ["-c", 'printf "%s\\n" "$1" > "$0"', `/tmp/herdr-scrollback-${standby}`, order], { timeout: 1000 });
+  if (sent.code !== 0) throw new Error(`standby ${standby} took no order: ${sent.stderr.trim()}`);
+  await start();
+}
+
+/** A standby Herdr picked up, waiting for an order. */
+const idle = () => terminals().find((t) => t.labels?.[LABEL] === "standby")?.address ?? null;
+
+/** Starts a standby terminal, and returns its address. */
+async function start() {
+  const result = await exec("hc", [
+    "run", "--bg", "--json", "--no-parent", "--rm", "--label", `${LABEL}=standby`, "--cwd", home(),
+    "--", "sh", "-c", STANDBY, "sh", `${appHome()}/mods/scrollback/scrollback.lua`,
+  ]);
+  const address = result.code === 0 ? JSON.parse(result.stdout)?.address : null;
+  if (!address) throw new Error(result.stderr.trim() || "hc run gave no terminal");
+  return address;
+}
+
+/**
+ * Waits until Herdr picked up `address`, for the first use after a restart.
+ * @param {string} address
+ */
+async function pickedUp(address, cx) {
+  const until = Date.now() + PICKUP_WAIT_MS;
+  while (!terminals().some((t) => t.address === address)) {
+    if (Date.now() > until) throw new Error(`Herdr never picked up terminal ${address}`);
+    await cx.sleep(16);
+  }
+  return address;
+}
