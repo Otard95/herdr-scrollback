@@ -33,9 +33,17 @@ vim.api.nvim_create_autocmd("TextYankPost", {
   end,
 })
 
+-- The cursor goes where the terminal's was: SCROLLBACK_UP rows above the last line, at
+-- column SCROLLBACK_COL (zero-based cells). Else on the last line with text.
 vim.api.nvim_create_autocmd("VimEnter", {
   callback = function()
     vim.cmd("normal! Gzb")
-    vim.fn.search("\\S", "bcW")
+    local up, col = tonumber(vim.env.SCROLLBACK_UP), tonumber(vim.env.SCROLLBACK_COL)
+    if not (up and col) then
+      vim.fn.search("\\S", "bcW")
+      return
+    end
+    vim.fn.cursor(math.max(1, vim.fn.line("$") - up), 1)
+    vim.cmd("normal! " .. (col + 1) .. "|")
   end,
 })

@@ -18,21 +18,26 @@ const HISTORY = 10000;
 const PICKUP_WAIT_MS = 3000;
 const LABEL = "scrollback";
 
-// Runs in the standby terminal. $1: nvim's config. Waits on its FIFO for the terminal to
-// read, its pane, the lines of history and the pane's size, then waits for its own
-// terminal to take the pane's size so nvim lays out the text as it was on screen.
+// Runs in the standby terminal. $1: nvim's config. Its FIFO gets two lines: first the
+// terminal to read, its pane, the lines of history and the pane's size; then where the
+// cursor was, as rows up from the last row and a column ("- -": not known). It opens the
+// FIFO read-write, so a writer closing it isn't an end of file. It waits for its
+// own terminal to take the pane's size, so nvim lays out the text as it was on screen.
 // nvim --clean --noplugin skips your config and plugins: it starts in 20 ms, not 270 ms.
 const STANDBY = `fifo=/tmp/herdr-scrollback-$HC_TERMINAL_ID
 trap 'rm -f "$fifo"' EXIT
 rm -f "$fifo"; mkfifo "$fifo" || exit 1
-read -r target pane lines rows cols < "$fifo"
-rm -f "$fifo"
+exec 3<>"$fifo"
+read -r target pane lines rows cols <&3
 hc label "$HC_TERMINAL_ID" ${LABEL}=busy >/dev/null
 f=$(mktemp) || exit 1
 hc read --lines "$lines" "$target" > "$f"
 i=0
 while [ "$(stty size)" != "$rows $cols" ] && [ $i -lt 100 ]; do sleep 0.005; i=$((i + 1)); done
-nvim --clean --noplugin -n -R -u "$1" "$f"
+read -r up col <&3
+exec 3<&-
+rm -f "$fifo"
+SCROLLBACK_UP=$up SCROLLBACK_COL=$col nvim --clean --noplugin -n -R -u "$1" "$f"
 rm -f "$f"
 herdr-app do terminal.show "{\\"pane\\":\\"$pane\\"}" >/dev/null`;
 
@@ -70,12 +75,52 @@ export default class Scrollback extends View {
 async function open(terminal, pane, cx) {
   const source = terminals().find((t) => t.address === terminal);
   const standby = idle() ?? (await pickedUp(await start(), cx));
+  // The cursor's cell, and the last row: Herdr only reports them as a selection.
+  run("terminal.select", { terminal, at: "cursor", mode: "cell" });
+  run("terminal.adjust_selection", { terminal, direction: "end" });
   run("terminal.show", { terminal: standby, pane });
+  const cursor = await cursorOf(terminal, cx);
+  run("terminal.clear_selection", { terminal });
   const lines = source?.program?.shell === true ? HISTORY : 0;
-  const order = [terminal, pane, lines, source?.rows ?? 0, source?.cols ?? 0].join(" ");
-  const sent = await exec("sh", ["-c", 'printf "%s\\n" "$1" > "$0"', `/tmp/herdr-scrollback-${standby}`, order], { timeout: 1000 });
-  if (sent.code !== 0) throw new Error(`standby ${standby} took no order: ${sent.stderr.trim()}`);
+  // Both lines in one exec: each exec costs a round trip nvim would wait for.
+  await send(standby, [
+    [terminal, pane, lines, source?.rows ?? 0, source?.cols ?? 0],
+    cursor ? [cursor.up, cursor.col] : ["-", "-"],
+  ]);
   await start();
+}
+
+/**
+ * Writes lines of words to a standby's FIFO.
+ * @param {string} standby
+ * @param {(string | number)[][]} lines
+ */
+async function send(standby, lines) {
+  const fifo = `/tmp/herdr-scrollback-${standby}`;
+  const text = lines.map((words) => words.join(" ")).join("\n");
+  const sent = await exec("sh", ["-c", 'printf "%s\\n" "$1" > "$0"', fifo, text], { timeout: 1000 });
+  if (sent.code !== 0) throw new Error(`standby ${standby} took no order: ${sent.stderr.trim()}`);
+}
+
+// Herdr reports a selection a frame after the command.
+const SELECTION_WAIT_MS = 100;
+
+/**
+ * Where the cursor is, from the selection open() made: its start is the cursor and its
+ * end the last row. Null when Herdr doesn't report it in time.
+ * @param {string} terminal
+ * @returns {Promise<{ up: number, col: number } | null>}
+ */
+async function cursorOf(terminal, cx) {
+  const until = Date.now() + SELECTION_WAIT_MS;
+  for (;;) {
+    const sel = terminals().find((t) => t.address === terminal)?.selection;
+    if (sel && sel.end.row >= sel.start.row && (sel.end.row > sel.start.row || sel.end.col > sel.start.col)) {
+      return { up: sel.end.row - sel.start.row, col: sel.start.col };
+    }
+    if (Date.now() > until) return null;
+    await cx.sleep(8);
+  }
 }
 
 /** A standby Herdr picked up, waiting for an order. */
